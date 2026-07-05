@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>Gestion des Dépenses Familiales</title>
+<meta name="theme-color" content="#241B12" />
+<link rel="manifest" href="manifest.json" />
+<link rel="icon" href="icon-192.png" />
+<link rel="apple-touch-icon" href="icon-192.png" />
+<style>
+  html, body { margin:0; padding:0; background:#241B12; }
+</style>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useCallback, useRef } = React;
+
+const fmt = (n) =>
+  (Number(n) || 0).toLocaleString("fr-FR").replace(/,/g, " ") + " F";
+
+const currentMonthKey = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+};
+
+const storage = {
+  get: (key) => {
+    const v = localStorage.getItem(key);
+    return v === null ? null : { value: v };
+  },
+  set: (key, value) => {
+    localStorage.setItem(key, value);
+    return { value };
+  },
+  listPrefix: (prefix) => {
+    const keys = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(prefix)) keys.push(k);
+    }
+    return keys;
+  },
+};
+
+const defaultData = (mois) => ({
+  mois,
+  salaire: 841000,
+  pret: 292000,
+  condimentsFamille: 75000,
+  epargneActive: false,
+  epargneMode: "fixe",
+  epargneValeur: 0,
+  primes: { rendement: 410000, interessementAMO: 125000, interessement075: 250000 },
+  primeRecue: false,
+  epargnePrimePct: 70,
+  revenusExtra: [],
+  epouses: [
+    { nom: "Épouse 1", logement: 44200, condiments: 75000, tv: 10000, elec: 15000, eau: 5000 },
+    { nom: "Épouse 2", logement: 50000, condiments: 75000, tv: 10000, elec: 15000, eau: 5000 },
+  ],
+  autres: [],
+});
+
+function computeTotals(data) {
+  const primes = data.primes || { rendement: 0, interessementAMO: 0, interessement075: 0 };
+  const totalPrimes = (Number(primes.rendement) || 0) + (Number(primes.interessementAMO) || 0) + (Number(primes.interessement075) || 0);
+  const primeMontant = data.primeRecue ? totalPrimes : 0;
+
+  const epouseTotal = (e) => e.logement + e.condiments + e.tv + e.elec + e.eau;
+  const totalEpouses = data.epouses.reduce((s, e) => s + epouseTotal(e), 0);
+  const totalAutres = data.autres.reduce((s, a) => s + (Number(a.montant) || 0), 0);
+  const totalRevenusExtra = (data.revenusExtra || []).reduce((s, a) => s + (Number(a.montant) || 0), 0);
+  const totalDepenses = data.pret + data.condimentsFamille + totalEpouses + totalAutres;
+  const revenuTotal = data.salaire + primeMontant + totalRevenusExtra;
+  const resteAvantEpargne = revenuTotal - totalDepenses;
+
+  let epargneRegulier = 0;
+  if (data.epargneActive) {
+    epargneRegulier =
+      data.epargneMode === "pourcentage"
+        ? Math.max(0, resteAvantEpargne) * ((Number(data.epargneValeur) || 0) / 100)
+        : Number(data.epargneValeur) || 0;
+  }
+  const epargnePrime = primeMontant * ((Number(data.epargnePrimePct) || 0) / 100);
+  const epargneMontant = epargneRegulier + epargnePrime;
+  const resteFinal = resteAvantEpargne - epargneMontant;
+
+  return { epouseTotal, totalEpouses, totalAutres, totalDepenses, totalPrimes, primeMontant, totalRevenusExtra, revenuTotal, resteAvantEpargne, epargneRegulier, epargnePrime, epargneMontant, resteFinal };
+}
+
+function Field({ label, value, onChange, mono = true }) {
+  return (
+    <label className="field">
+      <span className="field-label">{label}</span>
+      <input
+        type="number"
+        inputMode="numeric"
+        className={mono ? "field-input mono" : "field-input"}
+        value={value}
+        onChange={(e) => onChange(e.target.value === "" ? 0 : Number(e.target.value))}
+      />
+    </label>
+  );
+}
+
+function BudgetFamilial() {
+  const [data, setData] = useState(() => {
+    const mois = currentMonthKey();
+    const existing = storage.get(`budget:${mois}`);
+    return existing ? JSON.parse(existing.value) : defaultData(mois);
+  });
+  const [status, setStatus] = useState("");
+  const [historique, setHistorique] = useState([]);
+  const [showHistorique, setShowHistorique] = useState(false);
+
+  const refreshHistorique = useCallback((excludeMois, latestEntry) => {
+    const keys = storage.listPrefix("budget:");
+    const rows = [];
+    for (const k of keys) {
+      const mois = k.replace("budget:", "");
+      if (mois === excludeMois && latestEntry) {
+        rows.push({ mois, ...latestEntry });
+        continue;
+      }
+      const res = storage.get(k);
+      if (res && res.value) {
+        const d = JSON.parse(res.value);
+        const t = computeTotals(d);
+        rows.push({ mois, totalDepenses: t.totalDepenses, resteFinal: t.resteFinal, epargneMontant: t.epargneMontant });
+      }
+    }
+    rows.sort((a, b) => (a.mois < b.mois ? 1 : -1));
+    setHistorique(rows);
+  }, []);
+
+  useEffect(() => { refreshHistorique(); }, [refreshHistorique]);
+
+  const save = useCallback((next) => {
+    setData(next);
+    try {
+      storage.set(`budget:${next.mois}`, JSON.stringify(next));
+      setStatus("Enregistré");
+      setTimeout(() => setStatus(""), 1200);
+      const t = computeTotals(next);
+      refreshHistorique(next.mois, { totalDepenses: t.totalDepenses, resteFinal: t.resteFinal, epargneMontant: t.epargneMontant });
+    } catch (e) {
+      setStatus("Échec de l'enregistrement");
+    }
+  }, [refreshHistorique]);
+
+  const changeMois = (nouveauMois) => {
+    if (!nouveauMois) return;
+    const res = storage.get(`budget:${nouveauMois}`);
+    if (res && res.value) {
+      setData(JSON.parse(res.value));
+      return;
+    }
+    setData((prev) => ({ ...prev, mois: nouveauMois, autres: [] }));
+  };
+
+  const updateEpouse = (i, key, val) => {
+    const epouses = data.epouses.map((e, idx) => (idx === i ? { ...e, [key]: val } : e));
+    save({ ...data, epouses });
+  };
+  const updateTop = (key, val) => save({ ...data, [key]: val });
+  const addAutre = () => save({ ...data, autres: [...data.autres, { label: "Nouvelle dépense", montant: 0 }] });
+  const updateAutre = (i, key, val) => {
+    const autres = data.autres.map((a, idx) => (idx === i ? { ...a, [key]: val } : a));
+    save({ ...data, autres });
+  };
+  const removeAutre = (i) => save({ ...data, autres: data.autres.filter((_, idx) => idx !== i) });
+  const updatePrime = (key, val) => save({ ...data, primes: { ...(data.primes || {}), [key]: val } });
+  const addRevenuExtra = () => save({ ...data, revenusExtra: [...(data.revenusExtra || []), { label: "Entrée extra", montant: 0 }] });
+  const updateRevenuExtra = (i, key, val) => {
+    const revenusExtra = (data.revenusExtra || []).map((a, idx) => (idx === i ? { ...a, [key]: val } : a));
+    save({ ...data, revenusExtra });
+  };
+  const removeRevenuExtra = (i) => save({ ...data, revenusExtra: (data.revenusExtra || []).filter((_, idx) => idx !== i) });
+
+  const { epouseTotal, totalEpouses, totalAutres, totalDepenses, totalPrimes, primeMontant, totalRevenusExtra, revenuTotal, resteAvantEpargne, epargneRegulier, epargnePrime, epargneMontant, resteFinal } = computeTotals(data);
+  const primes = data.primes || { rendement: 0, interessementAMO: 0, interessement075: 0 };
+  const maxTotal = Math.max(...data.epouses.map(epouseTotal), 1);
+  const epargneCumulee = historique.reduce((s, h) => s + (h.epargneMontant || 0), 0);
+  const moisEnDeficit = historique.filter((h) => h.resteFinal < 0).length;
+
+  return (
+    <div className="app">
+      <div className="wrap">
+        <h1>Livre de comptes du mois</h1>
+        <div className="subtitle">Suivi des dépenses familiales et du budget disponible</div>
+
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 18, gap: 10, flexWrap: "wrap" }}>
+          <input type="month" className="mois-input" value={data.mois} onChange={(e) => changeMois(e.target.value)} />
+          <button className="btn-link" onClick={() => setShowHistorique((s) => !s)}>
+            {showHistorique ? "Masquer l'historique" : "Voir l'historique"}
+          </button>
+          <span className="status">{status}</span>
+        </div>
+
+        {resteFinal < 0 && (
+          <div className="alerte">
+            <span className="alerte-icone">⚠️</span>
+            <span>Attention : le budget de <strong>{data.mois}</strong> est en déficit de <strong>{fmt(Math.abs(resteFinal))}</strong>.</span>
+          </div>
+        )}
+
+        {showHistorique && (
+          <div className="card">
+            <div className="card-title">Historique mois par mois</div>
+            {historique.length === 0 ? (
+              <div style={{ color: "#8A765A", fontSize: 13 }}>Aucun mois enregistré pour l'instant.</div>
+            ) : (
+              <>
+                <table className="hist-table">
+                  <thead><tr><th>Mois</th><th>Dépenses</th><th>Épargne</th><th>Reste</th></tr></thead>
+                  <tbody>
+                    {historique.map((h) => (
+                      <tr key={h.mois} onClick={() => changeMois(h.mois)}>
+                        <td>{h.mois}</td>
+                        <td>{fmt(h.totalDepenses)}</td>
+                        <td>{fmt(h.epargneMontant)}</td>
+                        <td className={h.resteFinal < 0 ? "neg" : "pos"}>{fmt(h.resteFinal)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                <div style={{ marginTop: 14, fontSize: 13, color: "#B79E7F" }}>
+                  Épargne cumulée sur {historique.length} mois : <strong style={{ color: "#D9A441" }}>{fmt(epargneCumulee)}</strong>
+                  {moisEnDeficit > 0 && <> · {moisEnDeficit} mois en déficit</>}
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        <div className="card">
+          <div className="card-title">Équilibre entre les deux foyers</div>
+          <div className="balance-row">
+            {data.epouses.map((e, i) => {
+              const t = epouseTotal(e);
+              const pct = Math.round((t / maxTotal) * 100);
+              const color = i === 0 ? "#D9A441" : "#B5502E";
+              return (
+                <div className="balance-col" key={i}>
+                  <div className="balance-name">{e.nom}</div>
+                  <div className="balance-bar-track"><div className="balance-bar-fill" style={{ width: `${pct}%`, background: color }} /></div>
+                  <div className="balance-amount">{fmt(t)} / mois</div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="card">
+          <div className="card-title">Revenu et prélèvements fixes</div>
+          <div className="grid2">
+            <Field label="Salaire mensuel" value={data.salaire} onChange={(v) => updateTop("salaire", v)} />
+            <Field label="Prêt bancaire" value={data.pret} onChange={(v) => updateTop("pret", v)} />
+            <Field label="Condiments — grande famille" value={data.condimentsFamille} onChange={(v) => updateTop("condimentsFamille", v)} />
+          </div>
+        </div>
+
+        {data.epouses.map((e, i) => (
+          <div className="card" key={i}>
+            <div className="epouse-header">
+              <input className="epouse-name" value={e.nom} onChange={(ev) => updateEpouse(i, "nom", ev.target.value)} />
+              <span className="epouse-total">{fmt(epouseTotal(e))}</span>
+            </div>
+            <div className="grid2">
+              <Field label="Logement" value={e.logement} onChange={(v) => updateEpouse(i, "logement", v)} />
+              <Field label="Condiments" value={e.condiments} onChange={(v) => updateEpouse(i, "condiments", v)} />
+              <Field label="Abonnement télé" value={e.tv} onChange={(v) => updateEpouse(i, "tv", v)} />
+              <Field label="Électricité" value={e.elec} onChange={(v) => updateEpouse(i, "elec", v)} />
+              <Field label="Eau" value={e.eau} onChange={(v) => updateEpouse(i, "eau", v)} />
+            </div>
+          </div>
+        ))}
+
+        <div className="card">
+          <div className="card-title">Revenus extra</div>
+          {(data.revenusExtra || []).length === 0 && (
+            <div style={{ color: "#8A765A", fontSize: 13, marginBottom: 10 }}>
+              Ajoute ici toute rentrée d'argent occasionnelle (petit contrat, remboursement, vente, etc.).
+            </div>
+          )}
+          {(data.revenusExtra || []).map((a, i) => (
+            <div className="autre-row" key={i}>
+              <label className="field">
+                <span className="field-label">Libellé</span>
+                <input className="field-input" value={a.label} onChange={(ev) => updateRevenuExtra(i, "label", ev.target.value)} />
+              </label>
+              <label className="field amount-field">
+                <span className="field-label">Montant</span>
+                <input type="number" className="field-input mono" value={a.montant} onChange={(ev) => updateRevenuExtra(i, "montant", Number(ev.target.value) || 0)} />
+              </label>
+              <button className="btn-ghost" onClick={() => removeRevenuExtra(i)}>Retirer</button>
+            </div>
+          ))}
+          <button className="btn" onClick={addRevenuExtra}>+ Ajouter une entrée extra</button>
+        </div>
+
+        <div className="card">
+          <div className="card-title">Autres dépenses</div>
+          {data.autres.length === 0 && (
+            <div style={{ color: "#8A765A", fontSize: 13, marginBottom: 10 }}>
+              Ajoutez ici toute dépense qui ne rentre pas dans les catégories ci-dessus.
+            </div>
+          )}
+          {data.autres.map((a, i) => (
+            <div className="autre-row" key={i}>
+              <label className="field">
+                <span className="field-label">Libellé</span>
+                <input className="field-input" value={a.label} onChange={(ev) => updateAutre(i, "label", ev.target.value)} />
+              </label>
+              <label className="field amount-field">
+                <span className="field-label">Montant</span>
+                <input type="number" className="field-input mono" value={a.montant} onChange={(ev) => updateAutre(i, "montant", Number(ev.target.value) || 0)} />
+              </label>
+              <button className="btn-ghost" onClick={() => removeAutre(i)}>Retirer</button>
+            </div>
+          ))}
+          <button className="btn" onClick={addAutre}>+ Ajouter une dépense</button>
+        </div>
+
+        <div className="card">
+          <div className="card-title">Primes trimestrielles</div>
+          <div className="grid2">
+            <Field label="Rendement" value={primes.rendement} onChange={(v) => updatePrime("rendement", v)} />
+            <Field label="Intéressement AMO" value={primes.interessementAMO} onChange={(v) => updatePrime("interessementAMO", v)} />
+            <Field label="Intéressement 0,75" value={primes.interessement075} onChange={(v) => updatePrime("interessement075", v)} />
+          </div>
+          <div style={{ margin: "12px 0", fontSize: 13, color: "#B79E7F" }}>
+            Total par trimestre reçu : <strong style={{ color: "#D9A441" }}>{fmt(totalPrimes)}</strong>
+          </div>
+          <div className="toggle-row">
+            <label>
+              <input type="checkbox" checked={data.primeRecue} onChange={(e) => updateTop("primeRecue", e.target.checked)} />
+              Prime reçue ce mois-ci ({data.mois})
+            </label>
+          </div>
+          {data.primeRecue && (
+            <Field label="% de la prime versé automatiquement en épargne" value={data.epargnePrimePct} onChange={(v) => updateTop("epargnePrimePct", v)} />
+          )}
+        </div>
+
+        <div className="card">
+          <div className="card-title">Épargne automatique</div>
+          <div className="toggle-row">
+            <label>
+              <input type="checkbox" checked={data.epargneActive} onChange={(e) => updateTop("epargneActive", e.target.checked)} />
+              Mettre de côté chaque mois avant de calculer le reste
+            </label>
+          </div>
+          {data.epargneActive && (
+            <div className="grid2">
+              <label className="field">
+                <span className="field-label">Mode</span>
+                <select className="mode-select" value={data.epargneMode} onChange={(e) => updateTop("epargneMode", e.target.value)}>
+                  <option value="fixe">Montant fixe</option>
+                  <option value="pourcentage">Pourcentage du reste</option>
+                </select>
+              </label>
+              <Field label={data.epargneMode === "pourcentage" ? "Pourcentage (%)" : "Montant (F)"} value={data.epargneValeur} onChange={(v) => updateTop("epargneValeur", v)} />
+            </div>
+          )}
+        </div>
+
+        <div className="summary">
+          <div className="summary-line"><span>Prêt bancaire</span><span className="val">{fmt(data.pret)}</span></div>
+          <div className="summary-line"><span>Condiments grande famille</span><span className="val">{fmt(data.condimentsFamille)}</span></div>
+          {data.epouses.map((e, i) => (
+            <div className="summary-line" key={i}><span>Total {e.nom}</span><span className="val">{fmt(epouseTotal(e))}</span></div>
+          ))}
+          {data.autres.length > 0 && (
+            <div className="summary-line"><span>Autres dépenses</span><span className="val">{fmt(totalAutres)}</span></div>
+          )}
+          <div className="summary-line total"><span>Total des dépenses</span><span className="val">{fmt(totalDepenses)}</span></div>
+          <div className="summary-line"><span>Salaire</span><span className="val">{fmt(data.salaire)}</span></div>
+          {data.primeRecue && <div className="summary-line"><span>Prime reçue ce mois</span><span className="val">{fmt(primeMontant)}</span></div>}
+          {totalRevenusExtra > 0 && <div className="summary-line"><span>Revenus extra</span><span className="val">{fmt(totalRevenusExtra)}</span></div>}
+          {(data.primeRecue || totalRevenusExtra > 0) && <div className="summary-line total"><span>Revenu total du mois</span><span className="val">{fmt(revenuTotal)}</span></div>}
+          {(data.epargneActive || data.primeRecue) && (
+            <>
+              <div className="summary-line"><span>Reste avant épargne</span><span className="val">{fmt(resteAvantEpargne)}</span></div>
+              {data.epargneActive && <div className="summary-line"><span>Épargne régulière</span><span className="val">{fmt(epargneRegulier)}</span></div>}
+              {data.primeRecue && <div className="summary-line"><span>Épargne sur la prime</span><span className="val">{fmt(epargnePrime)}</span></div>}
+            </>
+          )}
+          <div style={{ color: resteFinal >= 0 ? "#9CB088" : "#E08B6F", fontFamily: "Fraunces, serif", fontSize: 28, marginTop: 14 }}>
+            Reste à vivre : {fmt(resteFinal)}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<BudgetFamilial />);
+</script>
+
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700&family=Work+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;600&display=swap');
+  * { box-sizing: border-box; }
+  .app { background:#241B12; min-height:100vh; color:#EFE6D3; font-family:'Work Sans', sans-serif; padding:28px 16px 60px; }
+  .wrap { max-width: 760px; margin: 0 auto; }
+  h1 { font-family:'Fraunces', serif; font-weight:700; font-size:clamp(24px, 5vw, 32px); margin:0 0 4px; color:#F3E9D2; }
+  .subtitle { color:#B79E7F; font-size:14px; margin-bottom:22px; }
+  .mois-input { background:transparent; border:1px solid #4A3A28; color:#EFE6D3; border-radius:6px; padding:6px 10px; font-family:'IBM Plex Mono', monospace; font-size:13px; }
+  .card { background:#2E2318; border:1px solid #46351F; border-radius:12px; padding:18px; margin-bottom:18px; }
+  .card-title { font-family:'Fraunces', serif; font-size:16px; color:#D9A441; margin:0 0 14px; letter-spacing:.01em; }
+  .grid2 { display:grid; grid-template-columns: 1fr 1fr; gap:12px; }
+  .balance-row { display:flex; gap:14px; margin-bottom:18px; }
+  .balance-col { flex:1; }
+  .balance-name { font-family:'Fraunces', serif; font-size:15px; margin-bottom:6px; color:#F3E9D2; }
+  .balance-bar-track { height:10px; background:#1B1409; border-radius:6px; overflow:hidden; }
+  .balance-bar-fill { height:100%; border-radius:6px; }
+  .balance-amount { font-family:'IBM Plex Mono', monospace; font-size:13px; color:#B79E7F; margin-top:6px; }
+  .epouse-header { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:10px; }
+  .epouse-name { background:transparent; border:none; color:#F3E9D2; font-family:'Fraunces', serif; font-size:16px; border-bottom:1px dashed #4A3A28; padding:2px 0; }
+  .epouse-total { font-family:'IBM Plex Mono', monospace; font-size:14px; color:#D9A441; }
+  .field { display:flex; flex-direction:column; gap:4px; }
+  .field-label { font-size:11px; letter-spacing:.04em; text-transform:uppercase; color:#B79E7F; }
+  .field-input { background:#241B12; border:1px solid #4A3A28; color:#EFE6D3; border-radius:6px; padding:8px 10px; font-size:15px; width:100%; }
+  .field-input.mono { font-family:'IBM Plex Mono', monospace; }
+  .field-input:focus { outline:2px solid #D9A441; outline-offset:1px; border-color:#D9A441; }
+  .autre-row { display:flex; gap:8px; align-items:flex-end; margin-bottom:10px; }
+  .autre-row .field { flex:1; }
+  .autre-row .amount-field { width:130px; flex:none; }
+  .btn { background:#D9A441; color:#241B12; border:none; border-radius:6px; padding:9px 14px; font-weight:600; cursor:pointer; font-size:14px; }
+  .btn:hover { background:#C6923A; }
+  .btn-ghost { background:transparent; color:#B5502E; border:1px solid #4A3A28; border-radius:6px; padding:8px 10px; cursor:pointer; font-size:13px; }
+  .btn-ghost:hover { border-color:#B5502E; }
+  .btn-link { background:transparent; color:#D9A441; border:none; cursor:pointer; font-size:13px; text-decoration:underline; padding:0; }
+  .summary { background:#1B1409; border-radius:12px; padding:20px; border:1px solid #46351F; }
+  .summary-line { display:flex; justify-content:space-between; padding:6px 0; font-size:14px; color:#CBB999; }
+  .summary-line.total { border-top:1px solid #46351F; margin-top:8px; padding-top:12px; font-size:16px; color:#F3E9D2; font-weight:600; }
+  .summary-line .val { font-family:'IBM Plex Mono', monospace; }
+  .status { font-size:12px; color:#7A8B69; height:16px; text-align:right; }
+  .alerte { background:#3A1712; border:1px solid #B5502E; color:#F3C7B8; border-radius:10px; padding:14px 16px; margin-bottom:18px; font-size:14px; display:flex; gap:10px; align-items:flex-start; }
+  .toggle-row { display:flex; align-items:center; gap:10px; margin-bottom:12px; }
+  .toggle-row label { font-size:13px; color:#CBB999; display:flex; align-items:center; gap:8px; cursor:pointer; }
+  .mode-select { background:#241B12; border:1px solid #4A3A28; color:#EFE6D3; border-radius:6px; padding:8px 10px; font-size:14px; }
+  .hist-table { width:100%; border-collapse:collapse; font-size:13px; }
+  .hist-table th { text-align:left; color:#B79E7F; font-weight:500; padding:6px 8px; border-bottom:1px solid #46351F; font-size:11px; text-transform:uppercase; }
+  .hist-table td { padding:8px; border-bottom:1px solid #362A19; font-family:'IBM Plex Mono', monospace; }
+  .hist-table tr:hover { background:#26190f; cursor:pointer; }
+  .neg { color:#E08B6F; }
+  .pos { color:#9CB088; }
+  @media (max-width: 480px) { .grid2 { grid-template-columns: 1fr; } .balance-row { flex-direction: column; } }
+</style>
+
+<script>
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('service-worker.js').catch(() => {});
+    });
+  }
+</script>
+</body>
+</html>
